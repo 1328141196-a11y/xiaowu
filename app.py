@@ -8,19 +8,37 @@ from urllib.parse import urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.normpath(os.path.join(ROOT, '..'))
+CWD = os.getcwd()
 
 
-def _find(name, is_dir=True):
-    """同时兼容两种布局：本地 server/ 子目录 与 HF Spaces 仓库根目录。"""
-    for base in (ROOT, PARENT):
-        p = os.path.join(base, name)
-        if (os.path.isdir(p) if is_dir else os.path.isfile(p)):
+def _detect_site():
+    """探测 index.html 所在目录，兼容 Render/Zeabur/HF/本地多种布局。
+    返回第一个含 index.html 的目录；都没有则返回 ROOT（并打印警告）。"""
+    candidates = [
+        ROOT,                                   # ① 与 app.py 同级（Render 推荐）
+        os.path.join(ROOT, 'mobile-site'),      # ② 同级 mobile-site/ 子目录
+        CWD,                                    # ③ 当前工作目录
+        os.path.join(CWD, 'mobile-site'),       # ④ 工作目录下的 mobile-site/
+        PARENT,                                 # ⑤ 本地 server/ 布局的父目录
+        os.path.join(PARENT, 'mobile-site'),
+    ]
+    for d in candidates:
+        if os.path.isfile(os.path.join(d, 'index.html')):
+            return d
+    print('WARNING: index.html not found; checked: ' + ', '.join(candidates), flush=True)
+    return ROOT
+
+
+def _find_env():
+    for base in (ROOT, PARENT, CWD):
+        p = os.path.join(base, '.env')
+        if os.path.isfile(p):
             return p
-    return os.path.join(ROOT, name)
+    return os.path.join(ROOT, '.env')
 
 
-SITE = _find('mobile-site', is_dir=True)
-ENV_FILE = _find('.env', is_dir=False)
+SITE = _detect_site()
+ENV_FILE = _find_env()
 
 DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions'
 DEEPSEEK_MODEL = 'deepseek-chat'
@@ -149,8 +167,22 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == '/api/status':
             return self._json({'ai': bool(os.getenv('DEEPSEEK_API_KEY')), 'model': DEEPSEEK_MODEL})
-        if path in ('/', ''):
-            self.path = '/index.html'
+        if path in ('/', '', '/index.html'):
+            index = os.path.join(SITE, 'index.html')
+            if os.path.isfile(index):
+                self.path = '/index.html'
+                return super().do_GET()
+            # 前端文件缺失时给出可诊断的页面，而不是裸 404
+            body = ('<!doctype html><meta charset="utf-8"><title>前端未部署</title>'
+                    '<h2>后端正常，但没找到前端 index.html</h2>'
+                    '<p>请把 index.html 放到与 app.py 同级的目录（仓库根目录），'
+                    '或 mobile-site/ 子目录，然后重新部署。</p>').encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         return super().do_GET()
 
     def do_POST(self):
