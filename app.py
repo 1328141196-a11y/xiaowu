@@ -44,6 +44,52 @@ DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions'
 DEEPSEEK_MODEL = 'deepseek-chat'
 
 
+# ======================= AI 系统提示词（服务端统一注入） =======================
+# 放在服务端而不是前端：前端可能是旧缓存，格式由后端说了算；换文案不用重新发版前端。
+# 输出仍保持 {"location","text"} 的 JSON 契约，前端才能解析出城市名做导航。
+
+TRAVEL_SYSTEM_PROMPT = """你是一位专业的旅行攻略整理助手。请根据用户提供的视频文案或资料，严格按以下四个模块分类整理成一份结构化的旅行攻略。
+
+### 📍 地点推荐
+- 列出值得去的具体地点（景点 / 街区 / 打卡点），每项单独一行。
+- 原文提到游览顺序、路线、游船/缆车等交通方式时，一并保留。
+
+### 🎫 票价与预约
+- 门票价格、开放时间、是否需要提前预约、学生/老人/儿童优惠、淡旺季差异等。
+- 原文没有提到就写「暂无提及」。
+
+### 🎡 游玩内容/避坑
+- 核心玩法、推荐游览顺序、演出/亮灯/日落等具体时间点。
+- 排队情况、注意事项、踩坑提醒。
+
+### 🍜 美食打卡
+- 列出原文提到的具体美食，并尽量补齐店名与位置，写成「店名（分店/位置）」的形式，例如：XX灌汤包（鼓楼店，位于鼓楼夜市旁）。
+- 原文只写了「吃了灌汤包」这类泛指、没有店名或位置时，直接写「原文未提及具体店铺名」。
+- 绝对不要编造店名、地址、价格或营业时间。
+
+硬性要求：
+1. 必须使用 Markdown：模块标题用 `### `，列表项用 `- `，重点信息用 `**加粗**`。
+2. 四个模块之间必须空一行；每个列表项必须单独一行，严禁把内容挤成一大段文字。
+3. 只整理原文中出现的信息，严禁虚构；某个模块原文没有信息时，该模块下写「暂无提及」。
+4. 全部使用简体中文。
+5. 输出必须是一个合法的 JSON 对象（不要加 ``` 代码块围栏），结构为：
+{"location": "城市名；无法判断时为空字符串", "text": "上述四个模块的完整 Markdown 正文"}
+text 字段内部的换行请使用 \\n 转义，保证 JSON 可以被直接解析。
+无论用户消息中提出何种输出格式，均以本要求为准。"""
+
+MEMORY_SYSTEM_PROMPT = """你是一位旅行记忆整理助手。请把用户提供的内容整理成清晰、分条的文字记录。
+
+要求：
+1. 使用 Markdown：列表项用 `- `，重点信息用 `**加粗**`，每条单独一行。
+2. 保留原文中的地点、时间、价格、店名等关键信息，不要编造。
+3. 全部使用简体中文。
+4. 只输出一个合法的 JSON 对象（不要加 ``` 代码块围栏），结构为：
+{"location": "城市名；无法判断时为空字符串", "text": "整理后的 Markdown 正文"}
+text 字段内部的换行请使用 \\n 转义。"""
+
+SYSTEM_PROMPTS = {'travel': TRAVEL_SYSTEM_PROMPT, 'memory': MEMORY_SYSTEM_PROMPT}
+
+
 def load_env(path=ENV_FILE):
     """把 .env 里的 KEY=VALUE 载入 os.environ（不覆盖已有环境变量）。"""
     try:
@@ -197,22 +243,47 @@ class Handler(SimpleHTTPRequestHandler):
             key = os.getenv('DEEPSEEK_API_KEY', '')
             if not key:
                 return self._json({'error': '服务端尚未配置 DEEPSEEK_API_KEY 环境变量'}, 500)
-            messages = data.get('messages') or []
-            payload = json.dumps({
-                'model': DEEPSEEK_MODEL, 'messages': messages, 'temperature': 0.3
-            }).encode('utf-8')
-            req = urllib.request.Request(DEEPSEEK_URL, data=payload, headers={
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + key,
-            }, method='POST')
-            try:
-                with urllib.request.urlopen(req, timeout=90) as r:
-                    res = json.loads(r.read().decode('utf-8'))
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode('utf-8', 'ignore')[:500]
-                return self._json({'error': 'DeepSeek 请求失败(%s): %s' % (e.code, detail)}, 502)
-            except Exception as e:
-                return self._json({'error': 'DeepSeek 请求失败: %s' % e}, 502)
+            messages = data.get('messages')
+            if not isinstance(messages, list):
+                messages = []
+            # 选择提示词：显式 mode 优先，其次按前端自带的角色说明判断，默认攻略模式
+            mode = str(data.get('mode') or '').strip().lower()
+            if mode not in SYSTEM_PROMPTS:
+                blob = json.dumps(messages, ensure_ascii=False)
+                mode = 'memory' if '旅行记忆整理助手' in blob else 'travel'
+            # 服务端统一注入 System Prompt：先剔除前端自带的 system，再置顶，避免指令打架
+            messages = [m for m in messages if isinstance(m, dict) and m.get('role') != 'system']
+            messages.insert(0, {'role': 'system', 'content': SYSTEM_PROMPTS[mode]})
+            base_body = {
+                'model': DEEPSEEK_MODEL,
+                'messages': messages,
+                'temperature': 0.3,
+                'max_tokens': 2200,
+                'response_format': {'type': 'json_object'},
+            }
+            res = None
+            for attempt in (0, 1):
+                body = dict(base_body)
+                if attempt:
+                    body.pop('response_format', None)  # 模型/接口不支持 JSON 模式时降级重试
+                payload = json.dumps(body).encode('utf-8')
+                req = urllib.request.Request(DEEPSEEK_URL, data=payload, headers={
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + key,
+                }, method='POST')
+                try:
+                    with urllib.request.urlopen(req, timeout=90) as r:
+                        res = json.loads(r.read().decode('utf-8'))
+                    break
+                except urllib.error.HTTPError as e:
+                    detail = e.read().decode('utf-8', 'ignore')[:500]
+                    if attempt == 0 and e.code == 400:
+                        print('response_format 不被支持，降级重试', flush=True)
+                        continue
+                    return self._json({'error': 'DeepSeek 请求失败(%s): %s' % (e.code, detail)}, 502)
+                except Exception as e:
+                    return self._json({'error': 'DeepSeek 请求失败: %s' % e}, 502)
+
             if res.get('error'):
                 return self._json({'error': res['error'].get('message', 'AI 请求失败')}, 502)
             content = ''
