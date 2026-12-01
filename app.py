@@ -4,7 +4,8 @@ API Key 从环境变量 DEEPSEEK_API_KEY 读取（由项目根目录 .env 提供
 前端与手机均不可见，.env 已加入 .gitignore。"""
 import os, json, re, html, gzip, zlib, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
+from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.normpath(os.path.join(ROOT, '..'))
@@ -42,6 +43,32 @@ ENV_FILE = _find_env()
 
 DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions'
 DEEPSEEK_MODEL = 'deepseek-chat'
+
+# ============ Supabase 云端存档（可通过环境变量关闭，不影响纯静态使用） ============
+SUPABASE_URL = os.getenv('SUPABASE_URL', '').strip().rstrip('/')
+SUPABASE_KEY = os.getenv('SUPABASE_ANON_KEY', '').strip()
+SYNC_TABLE = 'guides'
+_supabase_client = None
+_supabase_error = ''
+
+
+def get_supabase():
+    """懒加载：没配环境变量时返回 None，本地静态站仍可正常使用。"""
+    global _supabase_client, _supabase_error
+    if _supabase_client is not None:
+        return _supabase_client
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        _supabase_error = '未配置 SUPABASE_URL 或 SUPABASE_ANON_KEY'
+        return None
+    try:
+        from supabase import create_client
+        _supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        return _supabase_client
+    except Exception as e:
+        _supabase_error = 'Supabase 客户端初始化失败：%s' % e
+        print('[Supabase] ' + _supabase_error, flush=True)
+        return None
+
 
 
 # ======================= AI 系统提示词（服务端统一注入） =======================
@@ -209,6 +236,60 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _supabase_unavailable(self):
+        return self._json({'error': _supabase_error or '云端未配置'}, 503)
+
+    def _supabase_table_error(self, msg):
+        if '42P01' in msg or 'relation' in msg.lower() or 'does not exist' in msg.lower():
+            return self._json({'error': '数据库表不存在：请先在 Supabase 执行建表 SQL（guides 表）'}, 500)
+        return None
+
+    def _guide_get(self):
+        """GET /api/guide?key=同步码 -> 读取该同步码下的全部攻略页面。"""
+        sb = get_supabase()
+        if not sb:
+            return self._supabase_unavailable()
+        q = parse_qs(urlparse(self.path).query)
+        key = (q.get('key') or [''])[0].strip()
+        if not re.fullmatch(r'[A-Za-z0-9_-]{6,64}', key):
+            return self._json({'error': '同步码格式不正确（6-64 位字母、数字、_ 或 -）'}, 400)
+        try:
+            res = sb.table(SYNC_TABLE).select('data,updated_at').eq('id', key).limit(1).execute()
+            rows = getattr(res, 'data', None) or []
+            if not rows:
+                return self._json({'ok': True, 'data': None, 'updatedAt': None})
+            row = rows[0]
+            return self._json({'ok': True, 'data': row.get('data'), 'updatedAt': row.get('updated_at')})
+        except Exception as e:
+            msg = str(e)
+            err = self._supabase_table_error(msg)
+            if err:
+                return err
+            return self._json({'error': '读取云端失败：%s' % msg[:180]}, 500)
+
+    def _guide_post(self, data):
+        """POST /api/guide {key, data:[...]} -> 按同步码整体覆盖保存。"""
+        sb = get_supabase()
+        if not sb:
+            return self._supabase_unavailable()
+        key = str(data.get('key') or '').strip()
+        pages = data.get('data')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{6,64}', key):
+            return self._json({'error': '同步码格式不正确'}, 400)
+        if not isinstance(pages, list):
+            return self._json({'error': '攻略数据格式不正确'}, 400)
+        now = datetime.now(timezone.utc).isoformat()
+        row = {'id': key, 'data': pages, 'updated_at': now}
+        try:
+            sb.table(SYNC_TABLE).upsert(row, on_conflict='id').execute()
+            return self._json({'ok': True, 'updatedAt': now})
+        except Exception as e:
+            msg = str(e)
+            err = self._supabase_table_error(msg)
+            if err:
+                return err
+            return self._json({'error': '保存云端失败：%s' % msg[:180]}, 500)
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -220,6 +301,13 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == '/api/status':
             return self._json({'ai': bool(os.getenv('DEEPSEEK_API_KEY')), 'model': DEEPSEEK_MODEL})
+        if path == '/api/config':
+            sb = get_supabase()
+            return self._json({'cloud': bool(sb),
+                               'reason': '' if sb else _supabase_error,
+                               'table': SYNC_TABLE})
+        if path == '/api/guide':
+            return self._guide_get()
         if path in ('/', '', '/index.html'):
             index = os.path.join(SITE, 'index.html')
             if os.path.isfile(index):
@@ -245,6 +333,9 @@ class Handler(SimpleHTTPRequestHandler):
             data = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
         except Exception:
             return self._json({'error': 'invalid json'}, 400)
+
+        if path == '/api/guide':
+            return self._guide_post(data)
 
         if path == '/api/ai':
             key = os.getenv('DEEPSEEK_API_KEY', '')

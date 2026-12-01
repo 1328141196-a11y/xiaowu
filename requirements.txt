@@ -1,2 +1,2 @@
-# 本项目仅使用 Python 标准库（http.server / urllib / json / re / gzip 等），
-# 没有第三方依赖。此文件保留以满足 Zeabur 的 Python 项目构建要求。
+# http.server 等为标准库；Supabase Python 客户端用于云端存档同步。
+supabase>=2.0,<3
