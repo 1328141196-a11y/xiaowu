@@ -99,11 +99,21 @@ def get_supabase():
     return (SUPABASE_URL, SUPABASE_KEY)
 
 
+def _rest_base():
+    """归一化 Supabase base：剥掉可能自带的 /rest/v1 或 /rest 后缀，避免路径重复。"""
+    base = (SUPABASE_URL or '').strip().rstrip('/')
+    for suffix in ('/rest/v1', '/rest'):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
+    return base.rstrip('/')
+
+
 def _sb_request(method, path, body=None, prefer=None, timeout=30):
     """用标准库访问 Supabase PostgREST，强制 HTTP/1.1，规避 HTTP/2 StreamReset。"""
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise RuntimeError('未配置 SUPABASE_URL 或 SUPABASE_ANON_KEY')
-    url = SUPABASE_URL + '/rest/v1/' + path.lstrip('/')
+    url = _rest_base() + '/rest/v1/' + path.lstrip('/')
     headers = {
         'apikey': SUPABASE_KEY,
         'Authorization': 'Bearer ' + SUPABASE_KEY,
@@ -129,7 +139,8 @@ def _sb_request(method, path, body=None, prefer=None, timeout=30):
             return json.loads(raw.decode('utf-8'))
         except urllib.error.HTTPError as e:
             raw = e.read().decode('utf-8', 'replace')
-            raise RuntimeError('HTTP %d: %s' % (e.code, raw[:300]))
+            req_path = urlparse(url).path[:80]
+            raise RuntimeError('HTTP %d [path=%s]: %s' % (e.code, req_path, raw[:260]))
         except Exception as e:
             last = e
             if attempt == 0:
@@ -370,7 +381,9 @@ class Handler(SimpleHTTPRequestHandler):
             sb = get_supabase()
             return self._json({'cloud': bool(sb),
                                'reason': '' if sb else _supabase_error,
-                               'table': SYNC_TABLE})
+                               'table': SYNC_TABLE,
+                               'url_path': urlparse(SUPABASE_URL).path,
+                               'rest_base': urlparse(_rest_base()).path})
         if path == '/api/guide':
             return self._guide_get()
         if path in ('/', '', '/index.html'):
