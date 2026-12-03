@@ -53,21 +53,56 @@ _supabase_error = ''
 
 
 def get_supabase():
-    """懒加载：没配环境变量时返回 None，本地静态站仍可正常使用。"""
-    global _supabase_client, _supabase_error
-    if _supabase_client is not None:
-        return _supabase_client
+    """检查云端配置是否可用；返回 (url, key) 或 None。
+    不再使用 supabase-py：它在 Render 上走 HTTP/2 会被重置（StreamReset），
+    改用标准库 urllib 直接请求 PostgREST（HTTP/1.1）。"""
+    global _supabase_error
     if not SUPABASE_URL or not SUPABASE_KEY:
         _supabase_error = '未配置 SUPABASE_URL 或 SUPABASE_ANON_KEY'
         return None
-    try:
-        from supabase import create_client
-        _supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY)
-        return _supabase_client
-    except Exception as e:
-        _supabase_error = 'Supabase 客户端初始化失败：%s' % e
-        print('[Supabase] ' + _supabase_error, flush=True)
+    local_test = SUPABASE_URL.startswith('http://127.0.0.1') or SUPABASE_URL.startswith('http://localhost')
+    if not SUPABASE_URL.startswith('https://') and not local_test:
+        _supabase_error = 'SUPABASE_URL 必须以 https:// 开头'
         return None
+    return (SUPABASE_URL, SUPABASE_KEY)
+
+
+def _sb_request(method, path, body=None, prefer=None, timeout=30):
+    """用标准库访问 Supabase PostgREST，强制 HTTP/1.1，规避 HTTP/2 StreamReset。"""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError('未配置 SUPABASE_URL 或 SUPABASE_ANON_KEY')
+    url = SUPABASE_URL + '/rest/v1/' + path.lstrip('/')
+    headers = {
+        'apikey': SUPABASE_KEY,
+        'Authorization': 'Bearer ' + SUPABASE_KEY,
+        'Accept': 'application/json',
+        'Connection': 'close',
+        'User-Agent': 'xiaowu-guide/1.0',
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+        headers['Content-Length'] = str(len(data))
+    if prefer:
+        headers['Prefer'] = prefer
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    last = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            if not raw:
+                return None
+            return json.loads(raw.decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode('utf-8', 'replace')
+            raise RuntimeError('HTTP %d: %s' % (e.code, raw[:300]))
+        except Exception as e:
+            last = e
+            if attempt == 0:
+                continue
+    raise last
 
 
 
@@ -246,16 +281,14 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _guide_get(self):
         """GET /api/guide?key=同步码 -> 读取该同步码下的全部攻略页面。"""
-        sb = get_supabase()
-        if not sb:
+        if not get_supabase():
             return self._supabase_unavailable()
         q = parse_qs(urlparse(self.path).query)
         key = (q.get('key') or [''])[0].strip()
         if not re.fullmatch(r'[A-Za-z0-9_-]{6,64}', key):
             return self._json({'error': '同步码格式不正确（6-64 位字母、数字、_ 或 -）'}, 400)
         try:
-            res = sb.table(SYNC_TABLE).select('data,updated_at').eq('id', key).limit(1).execute()
-            rows = getattr(res, 'data', None) or []
+            rows = _sb_request('GET', '%s?id=eq.%s&select=data,updated_at&limit=1' % (SYNC_TABLE, key)) or []
             if not rows:
                 return self._json({'ok': True, 'data': None, 'updatedAt': None})
             row = rows[0]
@@ -269,8 +302,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _guide_post(self, data):
         """POST /api/guide {key, data:[...]} -> 按同步码整体覆盖保存。"""
-        sb = get_supabase()
-        if not sb:
+        if not get_supabase():
             return self._supabase_unavailable()
         key = str(data.get('key') or '').strip()
         pages = data.get('data')
@@ -281,7 +313,8 @@ class Handler(SimpleHTTPRequestHandler):
         now = datetime.now(timezone.utc).isoformat()
         row = {'id': key, 'data': pages, 'updated_at': now}
         try:
-            sb.table(SYNC_TABLE).upsert(row, on_conflict='id').execute()
+            _sb_request('POST', '%s?on_conflict=id' % SYNC_TABLE, body=[row],
+                        prefer='resolution=merge-duplicates,return=minimal')
             return self._json({'ok': True, 'updatedAt': now})
         except Exception as e:
             msg = str(e)
