@@ -45,8 +45,40 @@ DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions'
 DEEPSEEK_MODEL = 'deepseek-chat'
 
 # ============ Supabase 云端存档（可通过环境变量关闭，不影响纯静态使用） ============
-SUPABASE_URL = os.getenv('SUPABASE_URL', '').strip().rstrip('/')
-SUPABASE_KEY = os.getenv('SUPABASE_ANON_KEY', '').strip()
+def _clean_env_value(raw, field):
+    """从可能整段粘贴的 .env 文本里拆出某个字段的纯值。
+    例如把 'SUPABASE_URL=https://x\nSUPABASE_PUBLISHABLE_KEY=sb_...' 分别拆成
+    URL 和 key，避免换行进入 HTTP header 报 Invalid header value。"""
+    v = (raw or '').strip()
+    if not v:
+        return ''
+    if '\n' in v or '=' in v:
+        for line in v.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            k, _, val = line.partition('=')
+            k = k.strip().upper()
+            if k in field:
+                return val.strip().strip('"').strip("'")
+        # 整段里没有目标字段名时，退回取最后一个等号后的值
+        if '\n' not in v:
+            return v.rsplit('=', 1)[-1].strip().strip('"').strip("'")
+        return ''
+    return v
+
+
+def _sb_credentials():
+    raw_url = os.getenv('SUPABASE_URL', '')
+    raw_key = os.getenv('SUPABASE_ANON_KEY', '')
+    blob = raw_url + '\n' + raw_key
+    url = _clean_env_value(raw_url, {'SUPABASE_URL'}) or _clean_env_value(blob, {'SUPABASE_URL'})
+    key = (_clean_env_value(raw_key, {'SUPABASE_ANON_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_KEY'})
+           or _clean_env_value(blob, {'SUPABASE_ANON_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'SUPABASE_KEY'}))
+    return url.strip().rstrip('/'), key.strip()
+
+
+SUPABASE_URL, SUPABASE_KEY = _sb_credentials()
 SYNC_TABLE = 'guides'
 _supabase_client = None
 _supabase_error = ''
